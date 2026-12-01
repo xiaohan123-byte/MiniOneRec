@@ -1,3 +1,13 @@
+'''
+把CSV里的一行行数据，包装成模型能理解的「一问一答」训练样本。
+
+主线任务：序列推荐
+SidSFTDataset：用户按顺序交互了这些SID，请预测下一个SID　
+SidDataset：RL阶段用的同类任务，输出格式是【问题+答案】对
+
+语言对齐任务：让模型理解SID的含义
+
+'''
 import pandas as pd
 import torch
 from torch.utils.data import Dataset
