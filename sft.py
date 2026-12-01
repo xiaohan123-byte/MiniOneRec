@@ -114,9 +114,35 @@ def train(
     train_from_scratch: bool = False,
     sid_index_path: str = "",
     item_meta_path: str = "",
+    swanlab_project: str = "",
+    swanlab_run_name: str = "",
 ):
     set_seed(seed)
-    os.environ['WANDB_PROJECT'] = wandb_project
+    training_callbacks = [EarlyStoppingCallback(early_stopping_patience=3)]
+    if swanlab_project:
+        # Use the SDK callback: the Transformers 4.57 callback expects
+        # get_run() to return None, but newer SwanLab versions raise instead.
+        from swanlab.integration.transformers import SwanLabCallback
+        from swanlab_power import enable_swanlab_power_fallback
+
+        enable_swanlab_power_fallback()
+
+        # Older Transformers examples export a plain SWANLAB_PROJECT string,
+        # which conflicts with the current SDK's structured project settings.
+        os.environ.pop("SWANLAB_PROJECT", None)
+        training_callbacks.append(SwanLabCallback(
+            project=swanlab_project,
+            experiment_name=swanlab_run_name or None,
+        ))
+        tracking_backends = []
+        tracking_run_name = swanlab_run_name or None
+    elif wandb_project:
+        os.environ["WANDB_PROJECT"] = wandb_project
+        tracking_backends = ["wandb"]
+        tracking_run_name = wandb_run_name or None
+    else:
+        tracking_backends = []
+        tracking_run_name = None
     category_dict = {"Industrial_and_Scientific": "industrial and scientific items", "Office_Products": "office products", "Toys_and_Games": "toys and games", "Sports": "sports and outdoors", "Books": "books"}
     print(category)
     category = category_dict[category]
@@ -232,7 +258,7 @@ def train(
         eval_dataset=hf_val_dataset,
         args=transformers.TrainingArguments(
             # deepspeed=deepspeed,
-            run_name=wandb_run_name,
+            run_name=tracking_run_name,
             per_device_train_batch_size=micro_batch_size,
             per_device_eval_batch_size=micro_batch_size,
             gradient_accumulation_steps=gradient_accumulation_steps,
@@ -251,12 +277,12 @@ def train(
             load_best_model_at_end=True,
             ddp_find_unused_parameters=False if ddp else None,
             group_by_length=group_by_length,
-            report_to=None,
+            report_to=tracking_backends,
         ),
         data_collator=transformers.DataCollatorForSeq2Seq(
             tokenizer, pad_to_multiple_of=8, return_tensors="pt", padding=True
         ),
-        callbacks = [EarlyStoppingCallback(early_stopping_patience=3)],
+        callbacks=training_callbacks,
         # optimizers=(optimizer, lr_scheduler) 
     )
     model.config.use_cache = False
