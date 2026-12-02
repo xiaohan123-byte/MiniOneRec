@@ -30,8 +30,8 @@ k-means-constrained==0.7.3
 # Keep the constrained clustering stack compatible with NumPy 1.26.
 ortools==9.10.4067
 
-# rq/text2emb/utils.py still uses the pre-1.0 Completion/error APIs.
-openai==0.28.1
+# TRL 0.24 imports the OpenAI 1.x client from trl.trainer.judges.
+openai>=1.0,<2
 aiohttp>=3.10,<4
 requests>=2.32.3,<3
 loguru==0.7.3

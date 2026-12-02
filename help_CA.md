@@ -1,0 +1,5 @@
+本机原 SSL_CERT_FILE 指向不存在的证书。本次安装使用了系统 CA；后续若遇到证书错误，可执行：                                                                                                                                                                                 
+                                                                                                                                                                                                                                                                                    
+   ```bash                                                                                                                                                                                                                                                                          
+     export SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt                                                                                                                                                                                                                          
+   ```           

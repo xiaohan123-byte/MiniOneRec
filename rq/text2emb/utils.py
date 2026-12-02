@@ -34,7 +34,11 @@ def get_res_batch(model_name, prompt_list, max_tokens, api_info):
 def get_openai_batch(model_name, prompt_list, max_tokens, api_info):
     while True:
         try:
-            res = openai.Completion.create(
+            client = openai.OpenAI(
+                api_key=api_info["api_key_list"][-1],
+                base_url=api_info.get("base_url"),
+            )
+            res = client.completions.create(
                 model=model_name,
                 prompt=prompt_list,
                 temperature=0.4,
@@ -43,39 +47,30 @@ def get_openai_batch(model_name, prompt_list, max_tokens, api_info):
                 frequency_penalty=0,
                 presence_penalty=0
             )
-            output_list = []
-            for choice in res['choices']:
-                output = choice['text'].strip()
-                output_list.append(output)
+            return [choice.text.strip() for choice in res.choices]
 
-            return output_list
-
-        except openai.error.AuthenticationError as e:
+        except openai.AuthenticationError as e:
             print(e)
-            openai.api_key = api_info["api_key_list"].pop()
+            api_info["api_key_list"].pop()
             time.sleep(10)
-        except openai.error.RateLimitError as e:
+        except openai.RateLimitError as e:
             print(e)
             if str(e) == "You exceeded your current quota, please check your plan and billing details.":
-                openai.api_key = api_info["api_key_list"].pop()
+                api_info["api_key_list"].pop()
                 time.sleep(10)
             else:
-                print('\nopenai.error.RateLimitError\nRetrying...')
+                print('\nopenai.RateLimitError\nRetrying...')
                 time.sleep(10)
-        except openai.error.ServiceUnavailableError as e:
-            print(e)
-            print('\nopenai.error.ServiceUnavailableError\nRetrying...')
+        except openai.APITimeoutError:
+            print('\nopenai.APITimeoutError\nRetrying...')
             time.sleep(10)
-        except openai.error.Timeout:
-            print('\nopenai.error.Timeout\nRetrying...')
-            time.sleep(10)
-        except openai.error.APIError as e:
+        except openai.APIConnectionError as e:
             print(e)
-            print('\nopenai.error.APIError\nRetrying...')
+            print('\nopenai.APIConnectionError\nRetrying...')
             time.sleep(10)
-        except openai.error.APIConnectionError as e:
+        except openai.APIError as e:
             print(e)
-            print('\nopenai.error.APIConnectionError\nRetrying...')
+            print('\nopenai.APIError\nRetrying...')
             time.sleep(10)
         except Exception as e:
             print(e)
