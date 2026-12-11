@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full-data, full-parameter RL on one A100, initialized from the latest SFT.
+# Author-default data mixture, full-parameter RL initialized from latest SFT.
 set -euo pipefail
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$PROJECT_DIR"

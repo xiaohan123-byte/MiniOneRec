@@ -1,4 +1,4 @@
-"""Full-parameter, full-dataset MiniOneRec RL for a single CUDA GPU."""
+"""Full-parameter MiniOneRec RL with the author's default data mixture."""
 import argparse
 from collections import Counter
 import json
@@ -50,7 +50,7 @@ def parse_args():
     parser.add_argument('--max-completion-length', type=int, default=128)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--sample', type=int, default=-1,
-                        help='-1 uses all rows in every task; positive values are only for smoke tests.')
+                        help='-1 follows rl.py: full SID/alignment data and 10000 title-history rows.')
     parser.add_argument('--max-steps', type=int, default=-1)
     parser.add_argument('--no-eval', action='store_true')
     parser.add_argument('--no-save', action='store_true')
@@ -101,10 +101,15 @@ def main():
     category_text = {'Industrial_and_Scientific': 'industrial and scientific items',
                      'Office_Products': 'office products'}[category]
     catalog = {line.split('\t')[0].strip() for line in Path(info_file).read_text().splitlines()}
+    title_history_sample = args.sample if args.sample > 0 else 10000
+    # rl.py leaves this dataset's seed at its default (0), including the
+    # pandas random_state used to select the original 10,000-row subset.
+    title_history_seed = args.seed if args.sample > 0 else 0
     sources = [
         SidDataset(train_file, category=category_text, sample=args.sample, seed=args.seed),
         RLTitle2SidDataset(item_file, index_file, category=category_text, sample=args.sample, seed=args.seed),
-        RLSeqTitle2SidDataset(train_file, category=category_text, sample=args.sample, seed=args.seed),
+        RLSeqTitle2SidDataset(train_file, category=category_text,
+                             sample=title_history_sample, seed=title_history_seed),
     ]
     validation = SidDataset(valid_file, category=category_text, sample=args.sample, seed=args.seed)
 
@@ -200,6 +205,8 @@ def main():
     )
     output.mkdir(parents=True, exist_ok=True)
     manifest = {**vars(args), 'dataset_counts': counts, 'full_parameter': True,
+                'title_history_sample': title_history_sample,
+                'title_history_sample_seed': title_history_seed,
                 'effective_completion_batch': args.train_batch_size * args.gradient_accumulation_steps,
                 'effective_prompt_batch': args.train_batch_size * args.gradient_accumulation_steps // args.num_generations,
                 'trainable_parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
