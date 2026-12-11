@@ -134,6 +134,27 @@ bash sft.sh
 bash rl.sh
 ```
 
+### TS-Rec SFT (Qwen2.5-0.5B)
+
+`bash ts_rec_sft.sh` runs `ts_rec_sft.py`, including semantic-aware SID
+initialization and token-description alignment. Set `BASE_MODEL`, `PYTHON_BIN`,
+and `OUTPUT_DIR` to override paths. Defaults use all Industrial training rows,
+10 epochs, effective batch size 1024, microbatch 4, BF16, and gradient checkpointing.
+The supplied `ts_rec_data/Industrial_and_Scientific.description_keywords.json`
+covers this dataset's SID tokens. Other categories require matching descriptions.
+
+On cloud-a100-2, run the following from the repository root:
+
+```bash
+/root/rivermind-data/envs/minionerec/bin/python ts_rec_cloud_a100.py --smoke
+# After the smoke run exits successfully:
+/root/rivermind-data/envs/minionerec/bin/python ts_rec_cloud_a100.py
+```
+
+The launcher detaches training and records arguments, input hashes, commit, PID,
+log and exit code under `/root/rivermind-data/runs/`. The latest full run is in
+`runs/latest-ts-rec-sft.path`; model outputs are under `outputs/` in the same root.
+
 ### 5. Run the evaluation bash
 
 ```bash

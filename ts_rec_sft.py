@@ -127,9 +127,29 @@ def train(
     train_from_scratch: bool = False,
     sid_index_path: str = "",
     item_meta_path: str = "",
-    description_path: str =""
+    description_path: str ="",
+    max_steps: int = -1,
+    gradient_checkpointing: bool = True,
 ):
     set_seed(seed)
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    if micro_batch_size <= 0 or batch_size % (micro_batch_size * world_size):
+        raise ValueError("batch_size must be divisible by micro_batch_size * WORLD_SIZE")
+    for path in (train_file, eval_file, sid_index_path, item_meta_path, description_path):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(path)
+    with open(description_path, encoding="utf-8") as f:
+        prefix_description_text = json.load(f)
+    with open(sid_index_path, encoding="utf-8") as f:
+        sid_tokens = {token for sid in json.load(f).values() for token in sid}
+    described_tokens = [item["token"] for item in prefix_description_text]
+    if len(set(described_tokens)) != len(described_tokens) or set(described_tokens) != sid_tokens:
+        raise ValueError("Descriptions must cover each SID token exactly once")
+    for item in prefix_description_text:
+        if (not isinstance(item.get("keywords"), list) or not item["keywords"]
+                or not all(isinstance(k, str) and k.strip() for k in item["keywords"])
+                or not isinstance(item.get("description"), str) or not item["description"].strip()):
+            raise ValueError(f"Missing semantics for {item['token']}")
     os.environ['WANDB_PROJECT'] = wandb_project
 
     category_dict = {"Industrial_and_Scientific": "industrial and scientific", "Office_Products": "office products", "Toys_and_Games": "toys and games", "Books": "books"}
@@ -179,8 +199,8 @@ def train(
             model.resize_token_embeddings(len(tokenizer))
 
     # -------------------------------- SA-Init --------------------------------
-    with open(description_path, 'r') as f:
-        prefix_description_text = json.load(f)
+    if torch.cuda.is_available():
+        model.to(torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0))))
     for item in prefix_description_text:
         new_token = item['token']
         keywords = item['keywords']
@@ -269,6 +289,8 @@ def train(
             gradient_accumulation_steps=gradient_accumulation_steps,
             warmup_steps=20,
             num_train_epochs=num_epochs,
+            max_steps=max_steps,
+            gradient_checkpointing=gradient_checkpointing,
             learning_rate=learning_rate,
             bf16=True,
             logging_steps=1,
@@ -282,7 +304,7 @@ def train(
             load_best_model_at_end=True,
             ddp_find_unused_parameters=False if ddp else None,
             group_by_length=group_by_length,
-            report_to=None,
+            report_to="wandb" if wandb_project else "none",
         ),
         data_collator=transformers.DataCollatorForSeq2Seq(
             tokenizer, pad_to_multiple_of=8, return_tensors="pt", padding=True
