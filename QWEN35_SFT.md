@@ -63,7 +63,7 @@ bash sft_qwen35.sh
 ```
 
 Defaults: all training/validation rows, 10 epochs, learning rate 0.0003,
-effective batch 1024, microbatch 1, BF16, gradient checkpointing, cutoff 512,
+effective batch 1024, microbatch 2 (gradient accumulation 512), BF16, gradient checkpointing, cutoff 512,
 AdamW and seed 42. Checkpoints are written outside the repository to the data
 disk. Set `BASE_MODEL`, `OUTPUT_DIR`, `MICRO_BATCH_SIZE`, `BATCH_SIZE`,
 `NUM_EPOCHS` or `CATEGORY` to override the launcher defaults.
@@ -79,6 +79,8 @@ keep its report and logs.
 
 The successful report is at
 `/root/rivermind-data/outputs/qwen35_sft_probe_20261211_v3/probe_report.json`.
+These preflight measurements used microbatch 1. The subsequent full run uses
+microbatch 2 at the user's request; the table is not a microbatch-2 benchmark.
 Four updates on 96 real task examples, evaluation on 32 validation examples,
 model/optimizer/scheduler saving, and canonical text-checkpoint reloading passed.
 Both the backbone and SID embedding maximum parameter changes were nonzero.

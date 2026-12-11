@@ -22,5 +22,5 @@ exec "${PYTHON_BIN:-$CLOUD_ROOT/envs/qwen35-sft/bin/python}" -u sft_qwen35.py \
     --model "${BASE_MODEL:-$CLOUD_ROOT/models/Qwen3.5-2B-Base}" \
     --output-dir "${OUTPUT_DIR:-$CLOUD_ROOT/outputs/sft_qwen35_2b_$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)}" \
     --category "${CATEGORY:-Industrial_and_Scientific}" \
-    --batch-size "${BATCH_SIZE:-1024}" --micro-batch-size "${MICRO_BATCH_SIZE:-1}" \
+    --batch-size "${BATCH_SIZE:-1024}" --micro-batch-size "${MICRO_BATCH_SIZE:-2}" \
     --num-epochs "${NUM_EPOCHS:-10}" --learning-rate 0.0003 --cutoff-len 512 "$@"
