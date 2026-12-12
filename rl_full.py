@@ -1,10 +1,12 @@
-"""Full-parameter MiniOneRec RL with the author's default data mixture."""
+"""Single-GPU full-parameter or LoRA RL with the author's data mixture."""
 import argparse
 from collections import Counter
 import json
+from importlib.metadata import version
 import math
 import os
 from pathlib import Path
+import time
 
 
 def clean_sid(value):
@@ -32,7 +34,7 @@ def ranking_components(completions, targets, group_size):
     return exact, ranking
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model', required=True)
     parser.add_argument('--output-dir', required=True)
@@ -54,7 +56,13 @@ def parse_args():
     parser.add_argument('--max-steps', type=int, default=-1)
     parser.add_argument('--no-eval', action='store_true')
     parser.add_argument('--no-save', action='store_true')
-    args = parser.parse_args()
+    parser.add_argument('--lora', action='store_true')
+    parser.add_argument('--lora-r', type=int, default=16)
+    parser.add_argument('--lora-alpha', type=int, default=32)
+    parser.add_argument('--lora-dropout', type=float, default=0.0)
+    parser.add_argument('--benchmark', action='store_true',
+                        help='Measure training only; skip evaluation and all model/state saves.')
+    args = parser.parse_args(argv)
     if args.num_generations < 2 or any(b < args.num_generations or b % args.num_generations
                                       for b in (args.train_batch_size, args.eval_batch_size)):
         parser.error('Each batch must be a positive multiple of num-generations.')
@@ -62,6 +70,12 @@ def parse_args():
         parser.error('Invalid accumulation or sample value.')
     if args.save_total_limit < 1 or args.num_epochs <= 0 or args.learning_rate <= 0 or args.beta < 0:
         parser.error('Invalid training settings.')
+    if args.lora_r < 1 or args.lora_alpha < 1 or not 0 <= args.lora_dropout < 1:
+        parser.error('Invalid LoRA settings.')
+    if args.benchmark:
+        if args.max_steps < 2:
+            parser.error('Benchmark requires --max-steps >= 2 (first step is warmup).')
+        args.no_eval = args.no_save = True
     return args
 
 
@@ -74,7 +88,7 @@ def main():
     import npu_support  # noqa: F401
     import torch
     from datasets import Dataset
-    from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
+    from transformers import AutoModelForCausalLM, AutoTokenizer, TrainerCallback, set_seed
     from trl import GRPOConfig
     from data import SidDataset, RLTitle2SidDataset, RLSeqTitle2SidDataset
     from minionerec_trainer import ReReTrainer
@@ -148,6 +162,38 @@ def main():
                         gradient_checkpointing_kwargs={'use_reentrant': False})
                 self.model.train(was_training)
 
+    class PerformanceCallback(TrainerCallback):
+        def __init__(self):
+            self.started = None
+            self.measured_steps = 0
+            self.seconds = 0.0
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            torch.cuda.reset_peak_memory_stats()
+
+        def on_step_begin(self, args, state, control, **kwargs):
+            torch.cuda.synchronize()
+            self.started = time.perf_counter()
+
+        def on_step_end(self, args, state, control, **kwargs):
+            torch.cuda.synchronize()
+            # Exclude optimizer initialization / first-generation warmup.
+            if state.global_step > 1:
+                self.seconds += time.perf_counter() - self.started
+                self.measured_steps += 1
+
+        def summary(self):
+            completions = self.measured_steps * args.train_batch_size * args.gradient_accumulation_steps
+            return {
+                'measured_optimizer_steps': self.measured_steps,
+                'measured_train_seconds': self.seconds,
+                'completions_per_second': completions / self.seconds if self.seconds else None,
+                'prompts_per_second': completions / args.num_generations / self.seconds if self.seconds else None,
+                'peak_allocated_gib': torch.cuda.max_memory_allocated() / 2**30,
+                'peak_reserved_gib': torch.cuda.max_memory_reserved() / 2**30,
+                'gpu_total_gib': torch.cuda.get_device_properties(0).total_memory / 2**30,
+            }
+
     trainer = None
     telemetry = Counter()
 
@@ -171,11 +217,22 @@ def main():
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, padding_side='left', local_files_only=True)
     tokenizer.pad_token = tokenizer.eos_token
-    # FP32 parameters preserve small full-parameter RL optimizer updates;
-    # forward/backward use BF16 autocast, just as in the original RL trainer.
-    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32, local_files_only=True)
+    # Full RL keeps FP32 parameters. LoRA freezes the BF16 SFT base and
+    # PEFT promotes trainable adapter weights to FP32 for optimizer updates.
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, torch_dtype=torch.bfloat16 if args.lora else torch.float32,
+        local_files_only=True)
     model.config.use_cache = False
     model.config.pad_token_id = tokenizer.pad_token_id
+    peft_config = None
+    if args.lora:
+        from peft import LoraConfig
+        peft_config = LoraConfig(
+            task_type='CAUSAL_LM', r=args.lora_r, lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout, bias='none',
+            target_modules=['q_proj', 'k_proj', 'v_proj', 'o_proj',
+                            'gate_proj', 'up_proj', 'down_proj'],
+        )
     settings = GRPOConfig(
         output_dir=str(output), seed=args.seed, data_seed=args.seed,
         per_device_train_batch_size=args.train_batch_size,
@@ -187,12 +244,12 @@ def main():
         learning_rate=args.learning_rate, beta=args.beta, temperature=1.0,
         bf16=True, gradient_checkpointing=True,
         gradient_checkpointing_kwargs={'use_reentrant': False},
-        optim='paged_adamw_32bit', weight_decay=0.0, max_grad_norm=0.3,
+        optim='adamw_torch' if args.lora else 'paged_adamw_32bit', weight_decay=0.0, max_grad_norm=0.3,
         warmup_ratio=0.03, lr_scheduler_type='cosine',
         eval_strategy='no' if args.no_eval else 'steps', eval_steps=args.eval_steps,
         save_strategy='no' if args.no_save else 'steps', save_steps=0.1,
         save_total_limit=args.save_total_limit, logging_steps=1, report_to='none',
-        remove_unused_columns=False, use_vllm=False, sync_ref_model=True,
+        remove_unused_columns=False, use_vllm=False, sync_ref_model=not args.lora,
         ref_model_sync_steps=512, ref_model_mixup_alpha=0.6, loss_type='grpo',
     )
     trainer = FullTrainer(
@@ -202,25 +259,57 @@ def main():
         processing_class=tokenizer, info_file=info_file,
         beam_search=True, test_during_training=False,
         add_gt=False, dynamic_sampling=False, dapo=False, gspo=False,
+        peft_config=peft_config,
     )
+    if args.lora:
+        trainable = [name for name, p in trainer.model.named_parameters() if p.requires_grad]
+        if not trainable or any('lora_' not in name for name in trainable):
+            raise RuntimeError('LoRA baseline must train only adapter parameters.')
+        if trainer.ref_model is not None:
+            raise RuntimeError('LoRA reference must use the frozen SFT base with adapters disabled.')
+        trainer.model.print_trainable_parameters()
+    performance = PerformanceCallback()
+    trainer.add_callback(performance)
     output.mkdir(parents=True, exist_ok=True)
-    manifest = {**vars(args), 'dataset_counts': counts, 'full_parameter': True,
+    manifest = {**vars(args), 'model': str(model_path), 'dataset_counts': counts, 'full_parameter': not args.lora,
                 'title_history_sample': title_history_sample,
                 'title_history_sample_seed': title_history_seed,
                 'effective_completion_batch': args.train_batch_size * args.gradient_accumulation_steps,
                 'effective_prompt_batch': args.train_batch_size * args.gradient_accumulation_steps // args.num_generations,
-                'trainable_parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
-                'reference_sync_steps': settings.ref_model_sync_steps,
+                'trainable_parameters': sum(p.numel() for p in trainer.model.parameters() if p.requires_grad),
+                'total_parameters': sum(p.numel() for p in trainer.model.parameters()),
+                'reference_policy': 'fixed_sft' if args.lora else 'synchronized',
+                'reference_sync_steps': None if args.lora else settings.ref_model_sync_steps,
+                'lora_target_modules': peft_config.target_modules if peft_config else None,
+                'trainable_dtypes': sorted({str(p.dtype) for p in trainer.model.parameters() if p.requires_grad}),
+                'transformers': version('transformers'), 'trl': version('trl'),
+                'peft': version('peft') if args.lora else None,
                 'beam_do_sample': trainer.generation_config.do_sample,
                 'torch': torch.__version__, 'gpu': torch.cuda.get_device_name(0)}
+    if peft_config:
+        manifest['lora_target_modules'] = sorted(peft_config.target_modules)
     (output / 'run_config.json').write_text(json.dumps(manifest, indent=2))
     print('RL_CONFIG', json.dumps(manifest), flush=True)
-    trainer.train()
+    result = trainer.train()
+    summary = {**performance.summary(), 'trainer_metrics': result.metrics}
+    (output / 'performance.json').write_text(json.dumps(summary, indent=2))
+    (output / 'reward_counts.json').write_text(json.dumps(dict(telemetry), indent=2))
+    print('RL_PERFORMANCE', json.dumps(summary), flush=True)
+    if args.benchmark:
+        print('RL_BENCHMARK_COMPLETE', output, flush=True)
+        return
     final = output / 'final_checkpoint'
     trainer.save_model(str(final))
     tokenizer.save_pretrained(final)
     trainer.save_state()
-    (output / 'reward_counts.json').write_text(json.dumps(dict(telemetry), indent=2))
+    if args.lora:
+        # Keep the small adapter checkpoint for reuse, and export a standalone
+        # policy compatible with evaluate.py's AutoModelForCausalLM loader.
+        # Merge in FP32 so small RL updates are not rounded away in BF16.
+        merged = trainer.accelerator.unwrap_model(trainer.model).to(
+            device='cpu', dtype=torch.float32).merge_and_unload(safe_merge=True)
+        merged.save_pretrained(output / 'final_merged', safe_serialization=True)
+        tokenizer.save_pretrained(output / 'final_merged')
     print('RL_TRAINING_COMPLETE', final, flush=True)
 
 

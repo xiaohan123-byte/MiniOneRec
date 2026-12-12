@@ -1,0 +1,2 @@
+# Install into the existing MiniOneRec training environment (TRL 0.24.0).
+peft==0.17.1

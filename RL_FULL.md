@@ -4,6 +4,10 @@ Run `bash rl_cloud_a100.sh` from the project root after SFT. The launcher
 loads the latest SFT `final_checkpoint` from the persistent data disk.
 Override `MODEL_PATH`, `OUTPUT_DIR`, `PYTHON_BIN`, or `CLOUD_ROOT` as needed.
 
+For the SFT + LoRA RL baseline with measured microbatch tuning, see
+`RL_LORA.md` and `rl_lora_cloud_a100.sh`. Full-parameter mode remains the
+default in this entry point and in `rl_cloud_a100.sh`.
+
 `rl_full.py` uses the repository's `ReReTrainer`, constrained beam sampling,
 and the original sum of exact-match and normalized ranking rewards. It
 updates all parameters, without LoRA. The original `rl.py`, `rl.sh`, SFT
