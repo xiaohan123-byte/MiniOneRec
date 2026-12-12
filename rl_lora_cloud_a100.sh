@@ -36,7 +36,7 @@ fi
 exec "$PYTHON_BIN" -u rl_full.py --lora \
     --model "$MODEL_PATH" --output-dir "$OUTPUT_DIR" --category "$CATEGORY" \
     --lora-r "$LORA_R" --lora-alpha "$LORA_ALPHA" \
-    --train-batch-size "$MICRO_BATCH_SIZE" --eval-batch-size 16 \
+    --train-batch-size "$MICRO_BATCH_SIZE" --eval-batch-size "$MICRO_BATCH_SIZE" \
     --gradient-accumulation-steps "$((1024 / MICRO_BATCH_SIZE))" \
     --sample -1 --num-epochs 2 --num-generations 16 \
     --learning-rate "$LEARNING_RATE" --beta 1e-3 "$@"

@@ -23,8 +23,8 @@ def main():
     parser.add_argument('--output-dir', required=True, help='New directory for benchmark logs/results.')
     parser.add_argument('--train-output', help='If set, start full training after tuning, in this separate directory.')
     parser.add_argument('--category', default='Industrial_and_Scientific')
-    parser.add_argument('--batches', type=int, nargs='+', default=[16, 32, 64, 128])
-    parser.add_argument('--steps', type=int, default=4)
+    parser.add_argument('--batches', type=int, nargs='+', default=[16, 32, 64, 128, 256, 512])
+    parser.add_argument('--steps', type=int, default=6)
     parser.add_argument('--memory-fraction', type=float, default=0.9)
     parser.add_argument('--effective-batch', type=int, default=1024)
     parser.add_argument('--num-generations', type=int, default=16)
@@ -81,10 +81,11 @@ def main():
     selected = choose_batch(results, args.memory_fraction)
     batch = selected['batch']
     command = [*common, '--output-dir', str(train_output) if args.train_output else 'SET_TRAIN_OUTPUT',
-               '--train-batch-size', str(batch), '--eval-batch-size', str(args.num_generations),
+               '--train-batch-size', str(batch), '--eval-batch-size', str(batch),
                '--gradient-accumulation-steps', str(args.effective_batch // batch),
                '--num-epochs', '2', '--sample', '-1', '--beta', '0.001']
-    selection = {'micro_batch': batch, 'gradient_accumulation_steps': args.effective_batch // batch,
+    selection = {'micro_batch': batch, 'eval_micro_batch': batch,
+                 'gradient_accumulation_steps': args.effective_batch // batch,
                  'effective_completion_batch': args.effective_batch,
                  'effective_prompt_batch': args.effective_batch // args.num_generations,
                  'memory_fraction_limit': args.memory_fraction, 'measurement': selected,

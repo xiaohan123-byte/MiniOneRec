@@ -1,9 +1,9 @@
 # SFT -> LoRA RL baseline (one 40 GB A100)
 
 `bash rl_lora_cloud_a100.sh` loads the same latest SFT checkpoint as
-`rl_cloud_a100.sh`, benchmarks completion microbatches 16/32/64/128, then
+`rl_cloud_a100.sh`, benchmarks completion microbatches 16/32/64/128/256/512, then
 starts two epochs with the fastest measured batch whose PyTorch reserved
-memory peak is at most 90% of device capacity. Each candidate runs four
+memory peak is at most 90% of device capacity. Each candidate runs six
 optimizer steps on the full training data mixture, with accumulation 2;
 the first step is excluded from throughput timing. Every trial starts
 from SFT. OOM ends the increasing-batch sweep; other failures abort it.
@@ -31,12 +31,17 @@ The effective batch remains 1,024 completions / 64 prompts per update:
 | 32 | 2 | 32 |
 | 64 | 4 | 16 |
 | 128 | 8 | 8 |
+| 256 | 16 | 4 |
+| 512 | 32 | 2 |
 
 Larger microbatches are candidates, not a promise of lower runtime. The
 short sweep measures sampled training batches; later long prompts can use
 more memory. Keep the 10% headroom and inspect the early full-run peak.
 Run only when the GPU is free: PyTorch peaks do not count other processes
-or all CUDA context/library allocations. Validation uses microbatch 16.
+or all CUDA context/library allocations. Full-run validation uses the same
+microbatch as training: its no-gradient path uses less memory and avoids
+making frequent full-validation passes a batch-16 bottleneck. Benchmark
+trials disable evaluation; verify the validation path before a long run.
 
 LoRA defaults: rank 16, alpha 32, dropout 0, no bias training, all seven
 Qwen projection modules (`q/k/v/o_proj`, `gate/up/down_proj`). The SFT
