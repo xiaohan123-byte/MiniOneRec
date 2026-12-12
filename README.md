@@ -155,6 +155,23 @@ The launcher detaches training and records arguments, input hashes, commit, PID,
 log and exit code under `/root/rivermind-data/runs/`. The latest full run is in
 `runs/latest-ts-rec-sft.path`; model outputs are under `outputs/` in the same root.
 
+Evaluate a saved TS-Rec model with its training prompt and catalog-constrained
+50-beam search (single GPU):
+
+```bash
+python ts_rec_eval.py --model /path/to/final_checkpoint --output-dir /path/to/new_eval_run --detach
+```
+
+Defaults evaluate the complete Industrial test split and report HR/NDCG at
+1, 3, 5, 10, 20 and 50. Each output directory contains incremental
+`predictions.jsonl`, `metrics.json`, input/model hashes in `run.json`,
+`eval.log` and `exit_code`. All returned candidates are checked for catalog
+membership and duplicates. Use `--sample 4` for a small execution check;
+omit it for the full experiment. No previously interacted items are filtered.
+Metrics compare SID strings, as in the repository's original evaluation.
+The report includes SID collision counts: shared SIDs cannot distinguish the
+individual items they represent.
+
 ### 5. Run the evaluation bash
 
 ```bash
