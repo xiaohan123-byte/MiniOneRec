@@ -1,7 +1,29 @@
 import math
 import unittest
 
-from rl_full import ranking_components
+from rl_full import parse_args, rank_sampled_sequences, ranking_components
+
+
+class SamplingTest(unittest.TestCase):
+    def test_sampling_is_opt_in(self):
+        argv = ['--model', 'sft', '--output-dir', 'run']
+        self.assertEqual(parse_args(argv).sampling, 'beam')
+        self.assertEqual(parse_args(argv + ['--sampling', 'e2']).sampling, 'e2')
+
+    def test_e2_preserves_groups_duplicates_and_masks_after_eos(self):
+        import torch
+        ids = torch.tensor([[9, 1, 0, 0], [9, 2, 0, 0], [9, 2, 0, 0],
+                            [8, 1, 2, 0], [8, 2, 1, 0], [8, 2, 1, 0]])
+        logits = [torch.zeros(6, 3) for _ in range(3)]
+        logits[0][:3, 1] = 1
+        logits[1][0, 0] = -3  # Including EOS reverses the first-token preference.
+        logits[2][1, 0] = -100  # Padding must not affect the score.
+        logits[2][3, 0] = 3
+        ranked, scores, order = rank_sampled_sequences(ids, logits, 1, 0, 3)
+        self.assertEqual(order.tolist(), [[1, 2, 0], [0, 1, 2]])
+        self.assertTrue(torch.equal(ranked, ids[[1, 2, 0, 3, 4, 5]]))
+        self.assertAlmostEqual(scores[0, 1].item(), -math.log(2 + math.e) - math.log(3), places=5)
+        self.assertEqual(scores[0, 1].item(), scores[0, 2].item())
 
 
 class RankingRewardsTest(unittest.TestCase):

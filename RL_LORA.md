@@ -78,6 +78,26 @@ ignored `outputs/` locally or the remote data disk.
 
 Checks: `python -m unittest tests.test_rl_full tests.test_rl_lora`.
 
+## E2 independent sampling
+
+Use the measured microbatch to bypass benchmarking. For a second training
+stage starting at an existing LoRA policy, keep its original SFT as the
+frozen reference and initialize only the adapter weights. The optimizer
+and schedule start fresh. Choose a new output directory for each run.
+
+```bash
+MODEL_PATH="$SFT" OUTPUT_DIR="$NEW_OUTPUT" MICRO_BATCH_SIZE=128 LEARNING_RATE=5e-5 \
+  bash rl_lora_cloud_a100.sh --sampling e2 --init-adapter "$PREVIOUS_RUN/final_checkpoint"
+```
+
+Omit `--init-adapter` to compare E2 and beam from the same SFT initialization.
+E2 draws 16 independent constrained completions per prompt at temperature 1
+with no top-k or top-p truncation. It retains repeats, stably sorts within
+each group by summed full-vocabulary log probabilities through the first EOS,
+then applies the existing hit and rank rewards. No importance weighting is
+used. `categorical_diversity` measures the unique fraction. A group with all
+16 answers correct counts as a hit but has zero advantage signal.
+
 References: [PEFT LoRA configuration](https://huggingface.co/docs/peft/v0.17.0/en/package_reference/lora),
 [adapter checkpoint format and merging](https://huggingface.co/docs/peft/v0.17.0/en/developer_guides/checkpoint),
 [TRL reference synchronization and PEFT](https://github.com/huggingface/trl/issues/3108).

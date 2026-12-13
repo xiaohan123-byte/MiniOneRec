@@ -13,6 +13,29 @@ def clean_sid(value):
     return value.strip(' \r\n\t"')
 
 
+def rank_sampled_sequences(sequences, logits, prompt_length, eos_id, group_size):
+    """Sort each intact group by full-vocabulary log P(completion), including first EOS."""
+    import torch
+
+    tokens = sequences[:, prompt_length:]
+    if len(sequences) % group_size or not logits or len(logits) != tokens.size(1):
+        raise ValueError('Expected complete groups with one raw logit tensor per generation step.')
+    scores = torch.zeros(len(tokens), dtype=torch.float32, device=tokens.device)
+    active = torch.ones_like(scores, dtype=torch.bool)
+    for ids, raw in zip(tokens.unbind(1), logits):
+        # Sampling masks illegal SID continuations. Ranking, like beam evaluation,
+        # uses log_softmax BEFORE that mask, without length normalization.
+        logp = raw.float().log_softmax(-1).gather(1, ids[:, None]).squeeze(1)
+        scores += logp.masked_fill(~active, 0)
+        active = active & ids.ne(eos_id)
+    if not torch.isfinite(scores).all():
+        raise ValueError('Nonfinite E2 completion score.')
+    scores = scores.view(-1, group_size)
+    order = scores.argsort(dim=1, descending=True, stable=True)
+    offsets = torch.arange(len(scores), device=order.device)[:, None] * group_size
+    return sequences.index_select(0, (order + offsets).flatten()), scores, order
+
+
 def ranking_components(completions, targets, group_size):
     """Return rl.py's exact-match reward and normalized rank penalties."""
     if group_size < 2 or len(completions) != len(targets) or not completions:
@@ -57,12 +80,17 @@ def parse_args(argv=None):
     parser.add_argument('--no-eval', action='store_true')
     parser.add_argument('--no-save', action='store_true')
     parser.add_argument('--lora', action='store_true')
+    parser.add_argument('--init-adapter', help='Warm start LoRA from a saved adapter, with a new optimizer.')
+    parser.add_argument('--sampling', choices=['beam', 'e2'], default='beam',
+                        help='E2: independent constrained draws ranked by raw sequence log probability.')
     parser.add_argument('--lora-r', type=int, default=16)
     parser.add_argument('--lora-alpha', type=int, default=32)
     parser.add_argument('--lora-dropout', type=float, default=0.0)
     parser.add_argument('--benchmark', action='store_true',
                         help='Measure training only; skip evaluation and all model/state saves.')
     args = parser.parse_args(argv)
+    if args.init_adapter and not args.lora:
+        parser.error('--init-adapter requires --lora.')
     if args.num_generations < 2 or any(b < args.num_generations or b % args.num_generations
                                       for b in (args.train_batch_size, args.eval_batch_size)):
         parser.error('Each batch must be a positive multiple of num-generations.')
@@ -143,10 +171,31 @@ def main():
     print('DATASET_COUNTS', json.dumps(counts), flush=True)
 
     class FullTrainer(ReReTrainer):
+        def _generate_independent(self, model, prompt_ids, prompt_mask):
+            # The sampler already repeats each prompt G times. Keep all draws, including duplicates.
+            generated = model.generate(
+                prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
+                logits_processor=self.logits_processor, use_model_defaults=False,
+                num_beams=1, num_return_sequences=1, do_sample=True, temperature=1.0,
+                top_k=0, top_p=1.0, return_dict_in_generate=True, output_logits=True,
+            )
+            ranked, scores, order = rank_sampled_sequences(
+                generated.sequences, generated.logits, prompt_ids.size(1),
+                self.processing_class.eos_token_id, self.num_generations)
+            if not getattr(self, '_logged_e2', False):
+                print('E2_FIRST_GROUP', json.dumps({'logp': scores[0].tolist(),
+                                                    'order': order[0].tolist()}), flush=True)
+                self._logged_e2 = True
+            return ranked
+
         def _set_signature_columns_if_needed(self):
             self._signature_columns = ['prompt', 'target']
 
         def _prepare_inputs(self, inputs):
+            if args.sampling == 'e2':
+                g = self.num_generations
+                if len(inputs) % g or any(row != inputs[i - i % g] for i, row in enumerate(inputs)):
+                    raise ValueError('E2 requires contiguous groups for a single prompt and target.')
             was_training = self.model.training
             checkpointing = self.model.is_gradient_checkpointing
             self.model.eval()
@@ -203,13 +252,18 @@ def main():
             raise RuntimeError('Constrained generation produced an invalid SID.')
         exact, _ = ranking_components(cleaned, target, args.num_generations)
         groups = len(exact) // args.num_generations
-        hits = sum(any(exact[i:i + args.num_generations])
-                   for i in range(0, len(exact), args.num_generations))
+        g = args.num_generations
+        counts = [int(sum(exact[i:i + g])) for i in range(0, len(exact), g)]
+        hits = sum(k > 0 for k in counts)
+        signal = sum(0 < k < g for k in counts)
+        telemetry['signal_groups'] += signal
+        telemetry.update(f'hits_{k}' for k in counts)
         telemetry['groups'] += groups
         telemetry['hit_groups'] += hits
         telemetry['candidates'] += len(cleaned)
         if trainer is not None:
-            trainer._metrics['signal_group_fraction'].append(hits / groups)
+            trainer._metrics['signal_group_fraction'].append(signal / groups)
+            trainer._metrics['hit_group_fraction'].append(hits / groups)
         return exact
 
     def ndcg_rule_reward(prompts, completions, target, **kwargs):
@@ -225,6 +279,7 @@ def main():
     model.config.use_cache = False
     model.config.pad_token_id = tokenizer.pad_token_id
     peft_config = None
+    adapter_sha256 = None
     if args.lora:
         from peft import LoraConfig
         peft_config = LoraConfig(
@@ -233,6 +288,18 @@ def main():
             target_modules=['q_proj', 'k_proj', 'v_proj', 'o_proj',
                             'gate_proj', 'up_proj', 'down_proj'],
         )
+        if args.init_adapter:
+            import hashlib
+            from peft import PeftModel
+            adapter = Path(args.init_adapter).resolve()
+            saved = LoraConfig.from_pretrained(str(adapter), local_files_only=True)
+            if Path(saved.base_model_name_or_path).resolve() != model_path:
+                raise ValueError('Adapter and --model must refer to the same SFT checkpoint.')
+            for field in ('r', 'lora_alpha', 'lora_dropout', 'target_modules', 'bias'):
+                if getattr(saved, field) != getattr(peft_config, field):
+                    raise ValueError(f'LoRA adapter mismatch: {field}')
+            adapter_sha256 = hashlib.sha256((adapter / 'adapter_model.safetensors').read_bytes()).hexdigest()
+            model = PeftModel.from_pretrained(model, str(adapter), is_trainable=True, local_files_only=True)
     settings = GRPOConfig(
         output_dir=str(output), seed=args.seed, data_seed=args.seed,
         per_device_train_batch_size=args.train_batch_size,
@@ -257,9 +324,9 @@ def main():
         reward_funcs=[rule_reward, ndcg_rule_reward],
         train_dataset=train_dataset, eval_dataset=eval_dataset,
         processing_class=tokenizer, info_file=info_file,
-        beam_search=True, test_during_training=False,
+        beam_search=args.sampling == 'beam', test_during_training=False,
         add_gt=False, dynamic_sampling=False, dapo=False, gspo=False,
-        peft_config=peft_config,
+        peft_config=None if args.init_adapter else peft_config,
     )
     if args.lora:
         trainable = [name for name, p in trainer.model.named_parameters() if p.requires_grad]
@@ -279,12 +346,15 @@ def main():
                 'trainable_parameters': sum(p.numel() for p in trainer.model.parameters() if p.requires_grad),
                 'total_parameters': sum(p.numel() for p in trainer.model.parameters()),
                 'reference_policy': 'fixed_sft' if args.lora else 'synchronized',
+                'init_adapter_sha256': adapter_sha256,
                 'reference_sync_steps': None if args.lora else settings.ref_model_sync_steps,
                 'lora_target_modules': peft_config.target_modules if peft_config else None,
                 'trainable_dtypes': sorted({str(p.dtype) for p in trainer.model.parameters() if p.requires_grad}),
                 'transformers': version('transformers'), 'trl': version('trl'),
                 'peft': version('peft') if args.lora else None,
-                'beam_do_sample': trainer.generation_config.do_sample,
+                'beam_do_sample': trainer.beam_search and trainer.generation_config.do_sample,
+                'temperature': settings.temperature,
+                'ranking_order': 'raw_logprob_sum' if args.sampling == 'e2' else 'beam',
                 'torch': torch.__version__, 'gpu': torch.cuda.get_device_name(0)}
     if peft_config:
         manifest['lora_target_modules'] = sorted(peft_config.target_modules)

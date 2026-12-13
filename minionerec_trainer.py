@@ -662,6 +662,13 @@ class ReReTrainer(Trainer):
         if self.accelerator.is_main_process:
             llm_model = self.llm.llm_engine.model_executor.driver_worker.model_runner.model
             llm_model.load_weights(state_dict.items())
+
+    def _generate_independent(self, model, prompt_ids, prompt_mask):
+        return model.generate(
+            prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
+            logits_processor=self.logits_processor,
+        )
+
     def _prepare_inputs(self, inputs: dict[str, Union[torch.Tensor, Any]]) -> dict[str, Union[torch.Tensor, Any]]:
         device = self.accelerator.device
         prompts = [x["prompt"] for x in inputs]
@@ -856,9 +863,8 @@ class ReReTrainer(Trainer):
                         # print(f"dynSam_prompt_completion_ids: {prompt_completion_ids.shape}")
                             
                     else:
-                        prompt_completion_ids = unwrapped_model.generate(
-                            prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
-                            logits_processor=self.logits_processor,
+                        prompt_completion_ids = self._generate_independent(
+                            unwrapped_model, prompt_ids, prompt_mask
                         )
 
             if self.add_gt:
