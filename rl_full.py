@@ -81,8 +81,11 @@ def parse_args(argv=None):
     parser.add_argument('--no-save', action='store_true')
     parser.add_argument('--lora', action='store_true')
     parser.add_argument('--init-adapter', help='Warm start LoRA from a saved adapter, with a new optimizer.')
-    parser.add_argument('--sampling', choices=['beam', 'e2'], default='beam',
-                        help='E2: independent constrained draws ranked by raw sequence log probability.')
+    parser.add_argument('--sampling', choices=['beam', 'e2', 'exp3', 'exp4'], default='beam',
+                        help='E2 independent draws, Exp-3 reserved branches, Exp-4 prefix penalties.')
+    parser.add_argument('--explore-slots', type=int, default=4)
+    parser.add_argument('--prefix-penalty', type=float, default=0.2)
+    parser.add_argument('--pair-penalty', type=float, default=0.1)
     parser.add_argument('--lora-r', type=int, default=16)
     parser.add_argument('--lora-alpha', type=int, default=32)
     parser.add_argument('--lora-dropout', type=float, default=0.0)
@@ -91,6 +94,11 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.init_adapter and not args.lora:
         parser.error('--init-adapter requires --lora.')
+    if args.sampling == 'exp3' and not 0 < args.explore_slots < args.num_generations:
+        parser.error('Reserve at least one branch and leave at least one exploitation slot.')
+    if args.sampling == 'exp4' and any(not math.isfinite(x) or x < 0
+                                       for x in (args.prefix_penalty, args.pair_penalty)):
+        parser.error('Prefix penalties must be finite and nonnegative.')
     if args.num_generations < 2 or any(b < args.num_generations or b % args.num_generations
                                       for b in (args.train_batch_size, args.eval_batch_size)):
         parser.error('Each batch must be a positive multiple of num-generations.')
@@ -172,6 +180,18 @@ def main():
 
     class FullTrainer(ReReTrainer):
         def _generate_independent(self, model, prompt_ids, prompt_mask):
+            if args.sampling in ('exp3', 'exp4'):
+                from sid_beam import SIDBeam
+                if not hasattr(self, 'sid_beam'):
+                    self.sid_beam = SIDBeam(self.processing_class, catalog, args, prompt_ids.device)
+                g = self.num_generations
+                generated, scores = self.sid_beam.generate(model, prompt_ids[::g], prompt_mask[::g])
+                if not getattr(self, '_logged_sid_beam', False):
+                    print('SID_BEAM_FIRST_GROUP', json.dumps({
+                        'sampler': args.sampling, 'logp': scores[0].tolist(),
+                        'paths': generated[:g, prompt_ids.size(1):].tolist()}), flush=True)
+                    self._logged_sid_beam = True
+                return generated
             # The sampler already repeats each prompt G times. Keep all draws, including duplicates.
             generated = model.generate(
                 prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
@@ -192,10 +212,10 @@ def main():
             self._signature_columns = ['prompt', 'target']
 
         def _prepare_inputs(self, inputs):
-            if args.sampling == 'e2':
+            if args.sampling != 'beam':
                 g = self.num_generations
                 if len(inputs) % g or any(row != inputs[i - i % g] for i, row in enumerate(inputs)):
-                    raise ValueError('E2 requires contiguous groups for a single prompt and target.')
+                    raise ValueError('Rollouts require contiguous groups for a single prompt and target.')
             was_training = self.model.training
             checkpointing = self.model.is_gradient_checkpointing
             self.model.eval()
@@ -253,6 +273,18 @@ def main():
         exact, _ = ranking_components(cleaned, target, args.num_generations)
         groups = len(exact) // args.num_generations
         g = args.num_generations
+        if args.sampling in ('exp3', 'exp4'):
+            for start in range(0, len(cleaned), g):
+                group = cleaned[start:start + g]
+                if len(set(group)) != g:
+                    raise RuntimeError('Duplicate SID in hierarchical beam group.')
+                goal = clean_sid(target[start]).split('>')
+                parts = [sid.split('>') for sid in group]
+                for level in (1, 2):
+                    prefixes = {tuple(sid[:level]) for sid in parts}
+                    gt = tuple(goal[:level])
+                    trainer._metrics[f'unique_prefix_{level}'].append(len(prefixes))
+                    trainer._metrics[f'gt_prefix_{level}'].append(float(gt in prefixes))
         counts = [int(sum(exact[i:i + g])) for i in range(0, len(exact), g)]
         hits = sum(k > 0 for k in counts)
         signal = sum(0 < k < g for k in counts)
@@ -352,10 +384,12 @@ def main():
                 'trainable_dtypes': sorted({str(p.dtype) for p in trainer.model.parameters() if p.requires_grad}),
                 'transformers': version('transformers'), 'trl': version('trl'),
                 'peft': version('peft') if args.lora else None,
-                'beam_do_sample': trainer.beam_search and trainer.generation_config.do_sample,
+                'beam_do_sample': args.sampling != 'e2' and trainer.generation_config.do_sample,
                 'temperature': settings.temperature,
-                'ranking_order': 'raw_logprob_sum' if args.sampling == 'e2' else 'beam',
+                'ranking_order': 'beam' if args.sampling == 'beam' else 'raw_logprob_sum',
                 'torch': torch.__version__, 'gpu': torch.cuda.get_device_name(0)}
+    if args.sampling in ('exp3', 'exp4'):
+        manifest['beam_stages'] = ['sample_2G_keep_G', args.sampling, args.sampling]
     if peft_config:
         manifest['lora_target_modules'] = sorted(peft_config.target_modules)
     (output / 'run_config.json').write_text(json.dumps(manifest, indent=2))

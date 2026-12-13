@@ -101,3 +101,35 @@ used. `categorical_diversity` measures the unique fraction. A group with all
 References: [PEFT LoRA configuration](https://huggingface.co/docs/peft/v0.17.0/en/package_reference/lora),
 [adapter checkpoint format and merging](https://huggingface.co/docs/peft/v0.17.0/en/developer_guides/checkpoint),
 [TRL reference synchronization and PEFT](https://github.com/huggingface/trl/issues/3108).
+
+## Hierarchical SID rollouts on two independent A100s
+
+With the same Industrial SFT checkpoint as the LoRA Beam and E2 runs,
+start each command in its own session. Set `MODEL_PATH` to the checkpoint
+and optionally set `BEAM_BASELINE` to the directory containing the baseline
+Beam-50 predictions.json. The launcher defaults to the latest SFT run under
+`CLOUD_ROOT` when no checkpoint is specified.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash rl_sid_experiment.sh exp3
+CUDA_VISIBLE_DEVICES=1 bash rl_sid_experiment.sh exp4
+```
+
+Both use a width of 16. The first step draws 32 legal first tokens without
+replacement and keeps the 16 highest scores. Subsequent selections use all
+legal children of the surviving paths. They are deterministic given the
+first step, unlike the original stochastic Beam at every step.
+
+* Exp-3 keeps the best 12 second-level paths and reserves four more for
+  distinct, previously unrepresented first tokens. At the third step, each
+  reserved path keeps its best child and the first 12 paths compete for 12 slots.
+* Exp-4 greedily selects each path after subtracting 0.2 per selected sibling
+  sharing its first token and, at depth three, another 0.1 per selected sibling
+  sharing both tokens. Counts reset at each step.
+
+The selectors never receive the target. Final ranking uses unpenalized
+full-vocabulary log probabilities summed through newline and EOS. Training
+uses LoRA rank 16, alpha 32, LR 5e-5, batch 128, accumulation 8 and two epochs.
+The launcher records logs under `runs`, exports the merged model, evaluates
+deterministic Beam-50 and checks the 4,533 Industrial test rows. The optional
+comparison pairs rows by test order and checks input and target equality.
