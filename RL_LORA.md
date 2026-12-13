@@ -98,6 +98,20 @@ then applies the existing hit and rank rewards. No importance weighting is
 used. `categorical_diversity` measures the unique fraction. A group with all
 16 answers correct counts as a hit but has zero advantage signal.
 
+## Exp-1 high-temperature independent sampling
+
+Use the same SFT checkpoint, LoRA initialization, microbatch and learning
+rate as the E2 control. Only the rollout temperature changes.
+
+```bash
+MODEL_PATH="$SFT" OUTPUT_DIR="$NEW_OUTPUT" MICRO_BATCH_SIZE=128 LEARNING_RATE=5e-5 \
+  bash rl_lora_cloud_a100.sh --sampling e2 --temperature 1.5
+```
+
+The trainer scales the sampling logits once before applying the SID mask.
+Ranking uses the original unscaled logits. Keep repeats, rewards and loss
+unchanged. Compare the merged models using deterministic 50-beam evaluation.
+
 References: [PEFT LoRA configuration](https://huggingface.co/docs/peft/v0.17.0/en/package_reference/lora),
 [adapter checkpoint format and merging](https://huggingface.co/docs/peft/v0.17.0/en/developer_guides/checkpoint),
 [TRL reference synchronization and PEFT](https://github.com/huggingface/trl/issues/3108).

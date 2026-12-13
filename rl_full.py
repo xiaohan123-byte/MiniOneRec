@@ -83,12 +83,18 @@ def parse_args(argv=None):
     parser.add_argument('--init-adapter', help='Warm start LoRA from a saved adapter, with a new optimizer.')
     parser.add_argument('--sampling', choices=['beam', 'e2'], default='beam',
                         help='E2: independent constrained draws ranked by raw sequence log probability.')
+    parser.add_argument('--temperature', type=float, default=1.0,
+                        help='Independent rollout temperature (Exp-1: --sampling e2 --temperature 1.5).')
     parser.add_argument('--lora-r', type=int, default=16)
     parser.add_argument('--lora-alpha', type=int, default=32)
     parser.add_argument('--lora-dropout', type=float, default=0.0)
     parser.add_argument('--benchmark', action='store_true',
                         help='Measure training only; skip evaluation and all model/state saves.')
     args = parser.parse_args(argv)
+    if not math.isfinite(args.temperature) or args.temperature <= 0:
+        parser.error('--temperature must be finite and positive.')
+    if args.sampling != 'e2' and args.temperature != 1.0:
+        parser.error('Changing --temperature requires --sampling e2.')
     if args.init_adapter and not args.lora:
         parser.error('--init-adapter requires --lora.')
     if args.num_generations < 2 or any(b < args.num_generations or b % args.num_generations
@@ -173,6 +179,8 @@ def main():
     class FullTrainer(ReReTrainer):
         def _generate_independent(self, model, prompt_ids, prompt_mask):
             # The sampler already repeats each prompt G times. Keep all draws, including duplicates.
+            # ReReTrainer scales logits via TemperatureLogitsWarper before the SID mask.
+            # Keep generate's temperature neutral. output_logits retains unscaled scores.
             generated = model.generate(
                 prompt_ids, attention_mask=prompt_mask, generation_config=self.generation_config,
                 logits_processor=self.logits_processor, use_model_defaults=False,
@@ -308,7 +316,7 @@ def main():
         num_generations=args.num_generations, num_train_epochs=args.num_epochs,
         max_steps=args.max_steps, max_prompt_length=args.max_prompt_length,
         max_completion_length=args.max_completion_length,
-        learning_rate=args.learning_rate, beta=args.beta, temperature=1.0,
+        learning_rate=args.learning_rate, beta=args.beta, temperature=args.temperature,
         bf16=True, gradient_checkpointing=True,
         gradient_checkpointing_kwargs={'use_reentrant': False},
         optim='adamw_torch' if args.lora else 'paged_adamw_32bit', weight_decay=0.0, max_grad_norm=0.3,

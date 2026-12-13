@@ -10,6 +10,16 @@ class SamplingTest(unittest.TestCase):
         self.assertEqual(parse_args(argv).sampling, 'beam')
         self.assertEqual(parse_args(argv + ['--sampling', 'e2']).sampling, 'e2')
 
+    def test_independent_temperature(self):
+        argv = ['--model', 'sft', '--output-dir', 'run']
+        self.assertEqual(parse_args(argv).temperature, 1.0)
+        e2 = argv + ['--sampling', 'e2']
+        self.assertEqual(parse_args(e2).temperature, 1.0)
+        self.assertEqual(parse_args(e2 + ['--temperature', '1.5']).temperature, 1.5)
+        for base, value in [(argv, '1.5'), (e2, '0'), (e2, '-1'), (e2, 'inf'), (e2, 'nan')]:
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                parse_args(base + ['--temperature', value])
+
     def test_e2_preserves_groups_duplicates_and_masks_after_eos(self):
         import torch
         ids = torch.tensor([[9, 1, 0, 0], [9, 2, 0, 0], [9, 2, 0, 0],
